@@ -25,7 +25,7 @@ flowchart LR
 | Client | Bridge surface | Purpose |
 |---|---|---|
 | Even native Add Agent | `POST /` | OpenAI-style input, bounded synchronous answer |
-| Hermes Blink App | `/health`, `/api/sessions`, `/v1/runs/*` | Sessions, streaming, stop and approvals |
+| Hermes Blink App | `/health`, `/api/sessions`, `/v1/audio/transcriptions`, `/v1/runs/*` | Voice transcription, sessions, streaming, stop and approvals |
 
 Both clients can use the same disposable `BLINK_API_TOKEN`. The broader Hermes `API_SERVER_KEY` remains on the bridge host.
 

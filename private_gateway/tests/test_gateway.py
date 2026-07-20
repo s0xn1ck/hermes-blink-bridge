@@ -41,14 +41,40 @@ class FakeClient:
 def client(monkeypatch):
     fake = FakeClient()
     monkeypatch.setattr(module, "upstream", fake)
+    async def transcribe_wav(audio):
+        assert audio.startswith(b"RIFF")
+        return "spoken prompt"
+
     app = module.create_app(
         "blink-token",
         "hermes-key",
         "http://127.0.0.1:8642",
         g2_wait_seconds=0,
         g2_poll_seconds=0,
+        transcribe_wav=transcribe_wav,
     )
     return TestClient(app), fake
+
+
+def test_transcribes_authenticated_g2_wav_without_forwarding_audio(client):
+    http, fake = client
+    auth = {"Authorization": "Bearer blink-token", "Content-Type": "audio/wav"}
+    response = http.post("/v1/audio/transcriptions", content=b"RIFF" + b"voice" * 9, headers=auth)
+    assert response.status_code == 200
+    assert response.json() == {"text": "spoken prompt"}
+    assert not fake.calls
+
+
+def test_transcription_rejects_wrong_type_and_oversized_audio(client):
+    http, _ = client
+    auth = {"Authorization": "Bearer blink-token"}
+    assert http.post("/v1/audio/transcriptions", content=b"RIFF" + b"voice" * 9, headers=auth).status_code == 415
+    response = http.post(
+        "/v1/audio/transcriptions",
+        content=b"R" * (1_000_045),
+        headers={**auth, "Content-Type": "audio/wav"},
+    )
+    assert response.status_code == 413
 
 
 def test_requires_dedicated_blink_token(client):

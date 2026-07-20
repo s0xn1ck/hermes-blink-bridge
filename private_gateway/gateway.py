@@ -9,8 +9,11 @@ import json
 import os
 import re
 import time
+import tempfile
 import uuid
 from collections.abc import AsyncIterator
+from collections.abc import Awaitable, Callable
+from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -29,9 +32,38 @@ ALLOWED = [
     ("POST", re.compile(rf"^/v1/runs/{ID}/approval$")),
 ]
 MAX_BODY = 64 * 1024
+MAX_AUDIO_BODY = 1_000_044
 G2_MAX_INPUT = 8 * 1024
 G2_MAX_OUTPUT = 400
 upstream = httpx.AsyncClient(timeout=httpx.Timeout(60, connect=5), follow_redirects=False)
+
+
+async def _hermes_transcribe_wav(audio: bytes) -> str:
+    python = Path.home() / ".hermes/hermes-agent/venv/bin/python3"
+    worker = Path(__file__).with_name("transcribe_worker.py")
+    if not python.is_file() or not worker.is_file():
+        raise RuntimeError("Hermes transcription runtime is unavailable")
+    with tempfile.NamedTemporaryFile(suffix=".wav") as wav:
+        wav.write(audio)
+        wav.flush()
+        process = await asyncio.create_subprocess_exec(
+            str(python), str(worker), wav.name,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, _ = await asyncio.wait_for(process.communicate(), timeout=60)
+        except TimeoutError:
+            process.kill()
+            await process.wait()
+            raise RuntimeError("Transcription timed out") from None
+    if process.returncode != 0:
+        raise RuntimeError("Transcription failed")
+    payload = json.loads(stdout)
+    text = str(payload.get("text", "")).strip()
+    if not text:
+        raise RuntimeError("No speech detected")
+    return text
 
 
 def _loopback_origin(origin: str) -> str:
@@ -134,6 +166,7 @@ def create_app(
     *,
     g2_wait_seconds: float = 22,
     g2_poll_seconds: float = 0.25,
+    transcribe_wav: Callable[[bytes], Awaitable[str]] | None = None,
 ) -> FastAPI:
     if len(blink_token) < 1 or len(hermes_key) < 1:
         raise ValueError("Gateway credentials must not be empty")
@@ -147,6 +180,23 @@ def create_app(
         expose_headers=["Content-Type"],
         max_age=600,
     )
+    transcriber = transcribe_wav or _hermes_transcribe_wav
+
+    @app.post("/v1/audio/transcriptions")
+    async def transcribe_audio(request: Request) -> dict[str, str]:
+        _authenticate(request, blink_token)
+        if request.headers.get("content-type", "").split(";", 1)[0].strip() != "audio/wav":
+            raise HTTPException(415, "A WAV recording is required")
+        audio = await request.body()
+        if len(audio) > MAX_AUDIO_BODY:
+            raise HTTPException(413, "Recording too large")
+        if len(audio) < 45 or not audio.startswith(b"RIFF"):
+            raise HTTPException(400, "Invalid WAV recording")
+        try:
+            text = await transcriber(audio)
+        except Exception as exc:
+            raise HTTPException(502, "Voice transcription failed") from exc
+        return {"text": text}
 
     @app.post("/")
     async def native_add_agent(request: Request) -> dict:

@@ -1,67 +1,137 @@
 # Hermes Blink Bridge
 
-A narrow, self-hosted bridge between Even Realities G2 clients and a user-owned Hermes Agent API.
+[![CI](https://github.com/s0xn1ck/hermes-blink-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/s0xn1ck/hermes-blink-bridge/actions/workflows/ci.yml)
 
-This repository contains the backend only. The standalone G2 client lives in `s0xn1ck/hermes-blink-app`.
+A narrow, self-hosted gateway between Even Realities G2 clients and a user-owned Hermes Agent API. The standalone client is [Hermes Blink App](https://github.com/s0xn1ck/hermes-blink-app).
 
-Hermes Blink Bridge is an independent, unofficial project. It is not affiliated with or endorsed by Even Realities or Nous Research.
+> **Status: alpha.** The bridge is locally exercised and CI-verified. Keep it behind private HTTPS until hardware testing and abuse controls are complete.
 
-## One backend, two clients
+Hermes Blink Bridge is independent and is not affiliated with or endorsed by Even Realities or Nous Research.
 
-| Client | Public bridge surface | Purpose |
+## One bridge, two clients
+
+```mermaid
+flowchart LR
+    subgraph Phone[Even phone app]
+        NATIVE[Settings / Add Agent]
+        BLINK[Hermes Blink App]
+    end
+
+    NATIVE -->|POST /| BRIDGE[Hermes Blink Bridge]
+    BLINK -->|Sessions, Runs, SSE, Stop, Approval| BRIDGE
+    BRIDGE -->|Loopback only| HERMES[Hermes Agent API]
+```
+
+| Client | Bridge surface | Purpose |
 |---|---|---|
-| Even App `Settings -> Add Agent` | `POST /` | Native voice-to-text and concise synchronous answers |
-| Hermes Blink app | `/health`, `/api/sessions`, `/v1/runs/...` | Sessions, streaming, stop and one-time approvals |
+| Even native Add Agent | `POST /` | OpenAI-style input, bounded synchronous answer |
+| Hermes Blink App | `/health`, `/api/sessions`, `/v1/runs/*` | Sessions, streaming, stop and approvals |
 
-Both surfaces map to the same loopback-only Hermes API. The broad Hermes API credential remains on the bridge host. Phones receive only a separate disposable `BLINK_API_TOKEN`.
+Both clients can use the same disposable `BLINK_API_TOKEN`. The broader Hermes `API_SERVER_KEY` remains on the bridge host.
 
-## Security boundary
+## Trust boundaries
 
-- Hermes upstream must be plain HTTP on a loopback address.
-- Upstream redirects are disabled.
-- Proxy methods and normalized paths use an exact allowlist.
-- Request bodies are capped at 64 KiB.
-- Native Add Agent input is capped at 8 KiB and output at 400 characters.
-- Approval values are restricted to `once` and `deny`.
-- Streaming connections have bounded connect/read/write timeouts.
-- Errors do not return upstream bodies.
-- The process binds to `127.0.0.1:8765`; production ingress must use private HTTPS.
+```mermaid
+flowchart TB
+    INTERNET[Public internet] -. blocked by default .-> PRIVATE[Private HTTPS ingress]
+    PHONE[Phone / G2] -->|Disposable token| PRIVATE
+    PRIVATE --> BRIDGE[Bridge on 127.0.0.1:8765]
+    BRIDGE -->|Server-only key| HERMES[Hermes on loopback]
 
-## Setup
+    subgraph Untrusted
+        PHONE
+        INTERNET
+    end
+
+    subgraph LocalHost[User-owned host]
+        BRIDGE
+        HERMES
+    end
+```
+
+The bridge is an adapter, not an arbitrary OpenAI proxy. It does not accept upstream URLs, provider credentials or unrestricted methods from the phone.
+
+## Request flow
+
+```mermaid
+sequenceDiagram
+    participant C as G2 Client
+    participant B as Blink Bridge
+    participant H as Hermes API
+    C->>B: Bearer-authenticated request
+    B->>B: Validate token, route, method and body
+    B->>H: Forward through exact allowlist
+    H-->>B: Run state or SSE events
+    B-->>C: Bounded normalized response
+```
+
+## Security controls
+
+- Loopback bind on `127.0.0.1:8765`
+- Exact route and method allowlist
+- Upstream redirects disabled
+- 64 KiB request-body ceiling
+- Native Add Agent input ceiling of 8 KiB
+- Native display output ceiling of 400 characters
+- Approval values restricted to `once` and `deny`
+- Bounded connect, read, write and pool timeouts
+- No upstream response bodies in public errors
+- Dedicated disposable phone token
+- Broad Hermes credential never leaves the host
+
+## Configuration
 
 Requirements: Python 3.12 and `uv`.
 
 ```bash
 uv venv --python 3.12 private_gateway/.venv
-uv pip install --python private_gateway/.venv/bin/python -r private_gateway/requirements.txt
+uv pip install --python private_gateway/.venv/bin/python \
+  -r private_gateway/requirements.txt
 mkdir -p "$HOME/.config/hermes-blink"
-cp private_gateway/gateway.env.example "$HOME/.config/hermes-blink/gateway.env"
+cp private_gateway/gateway.env.example \
+  "$HOME/.config/hermes-blink/gateway.env"
 chmod 600 "$HOME/.config/hermes-blink/gateway.env"
 ```
 
-Replace the placeholder credentials, then run:
+Set the placeholders in `gateway.env`:
+
+| Variable | Purpose |
+|---|---|
+| `BLINK_API_TOKEN` | Random disposable credential used by the phone clients |
+| `API_SERVER_KEY` | Existing Hermes API credential, server-side only |
+| `HERMES_API_BASE_URL` | Loopback Hermes API origin |
+| `EVEN_G2_WAIT_SECONDS` | Native Add Agent synchronous wait budget |
+| `EVEN_G2_POLL_SECONDS` | Native Add Agent status polling interval |
+
+Run:
 
 ```bash
 private_gateway/run.sh
 ```
 
-For private Tailscale ingress:
+Private Tailscale ingress example:
 
 ```bash
 tailscale serve --bg --https=8443 http://127.0.0.1:8765
 ```
 
-Do not use Tailscale Funnel unless you intentionally want public internet exposure and have added independent abuse controls.
+Do not use Tailscale Funnel or public ingress until independent rate limiting, revocation and abuse controls are deployed.
 
-## Test
+## Validation
 
 ```bash
 uv venv --python 3.12 private_gateway/.venv
-uv pip install --python private_gateway/.venv/bin/python -r private_gateway/requirements-dev.txt
+uv pip install --python private_gateway/.venv/bin/python \
+  -r private_gateway/requirements-dev.txt
 private_gateway/.venv/bin/pytest -q private_gateway/tests
 private_gateway/.venv/bin/ruff check private_gateway
-private_gateway/.venv/bin/bandit -q -r private_gateway -x private_gateway/tests,private_gateway/.venv
+private_gateway/.venv/bin/bandit -q -r private_gateway \
+  -x private_gateway/tests,private_gateway/.venv
 private_gateway/.venv/bin/pip-audit --local
 ```
 
-See [`deployment.md`](deployment.md) and [`SECURITY.md`](SECURITY.md).
+See [deployment.md](deployment.md) and [SECURITY.md](SECURITY.md).
+
+## License
+
+MIT

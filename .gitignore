@@ -1,0 +1,11 @@
+private_gateway/.venv/
+.venv/
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+gateway.env
+*.log
+.DS_Store
